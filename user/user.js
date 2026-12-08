@@ -17,70 +17,95 @@ router.use(express.json());
 var NAME_REGEX = /^[A-Za-z]+(?: [A-Za-z]+)*$/;
 var EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 var DEFAULT_ROLE = "attendee";
+var ALLOWED_ROLES = ["attendee", "exhibitor"];   // admin is never created from the public register
 var DEFAULT_INCOME = 1000;      // starting balance for every new user
 var DEFAULT_CURRENCY = "PKR";
 
 router.post("/register", async (req, res) => {
-  var { name, email, password } = req.body || {};
+  try {
+    var { name, email, password, role } = req.body || {};
 
-  if (!name || !email || !password) {
-    res.json({ "message": "Name, email and password are required" });
-  }
+    if (!name || !email || !password) {
+      return res.status(400).json({ msg: "fail", error: "Name, email and password are required" });
+    }
 
-  var trimmedName = String(name).trim();
-  var normalizedEmail = String(email).trim().toLowerCase();
+    var trimmedName = String(name).trim();
+    var normalizedEmail = String(email).trim().toLowerCase();
+    var passwordText = String(password);
 
-  if (!NAME_REGEX.test(trimmedName)) {
-     res.json({
-      "message": "Name must contain only letters and spaces (no numbers or special characters).",
+    if (trimmedName.length < 2 || trimmedName.length > 60 || !NAME_REGEX.test(trimmedName)) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Name must be 2 to 60 letters and spaces only (no numbers or special characters)",
+      });
+    }
+    if (!EMAIL_REGEX.test(normalizedEmail)) {
+      return res.status(400).json({ msg: "fail", error: "Invalid email format" });
+    }
+    // bcrypt only uses the first 72 bytes, so longer passwords are refused
+    if (passwordText.length < 8 || Buffer.byteLength(passwordText, "utf8") > 72) {
+      return res.status(400).json({ msg: "fail", error: "Password must be 8 to 72 characters" });
+    }
+
+    // Role: only attendee or exhibitor can be chosen here, never admin
+    var chosenRole = DEFAULT_ROLE;
+    if (role !== undefined && role !== null && role !== "") {
+      chosenRole = String(role).trim().toLowerCase();
+      if (chosenRole === "admin") {
+        return res.status(403).json({ msg: "fail", error: "Role not allowed" });
+      }
+      if (!ALLOWED_ROLES.includes(chosenRole)) {
+        return res.status(400).json({ msg: "fail", error: "Role must be attendee or exhibitor" });
+      }
+    }
+
+    var existingUser = await db.collection("Users").findOne({ email: normalizedEmail });
+    if (existingUser) {
+      return res.status(409).json({ msg: "fail", error: "Email already registered" });
+    }
+
+    var hashedPassword = await bcrypt.hash(passwordText, 10);
+
+    // Income and currency are set by the server only; anything the client sends for them is ignored
+    var newUser = {
+      name: trimmedName,
+      email: normalizedEmail,
+      password: hashedPassword,
+      role: chosenRole,
+      income: DEFAULT_INCOME,
+      currency: DEFAULT_CURRENCY,
+      createdAt: new Date(),
+    };
+
+    var result = await db.collection("Users").insertOne(newUser);
+
+    var token = jwt.sign(
+      { id: result.insertedId, email: normalizedEmail, role: chosenRole },
+      process.env.JWT_SECRET,
+      { expiresIn: "1h" }
+    );
+
+    return res.status(201).json({
+      msg: "success",
+      message: `Your role is ${chosenRole}`,
+      token: token,
+      data: {
+        id: result.insertedId,
+        name: trimmedName,
+        email: normalizedEmail,
+        role: chosenRole,
+        income: DEFAULT_INCOME,
+        currency: DEFAULT_CURRENCY,
+      },
     });
+  } catch (err) {
+    // 11000 = duplicate key (two sign-ups with the same email at the same moment)
+    if (err && err.code === 11000) {
+      return res.status(409).json({ msg: "fail", error: "Email already registered" });
+    }
+    console.error("Register error:", err);
+    return res.status(500).json({ msg: "fail", error: "Something went wrong, please try again" });
   }
-  if (!EMAIL_REGEX.test(normalizedEmail)) {
-    res.json({ "message": "Invalid email format" });
-  }
-  if (String(password).length < 6) {
-     res.json({ "message": "Password must be at least 6 characters" });
-  }
-
-  var existingUser = await db.collection("Users").findOne({ email: normalizedEmail });
-  if (existingUser) {
-    res.json({ "message": "Email already registered" });
-  }
-
-  var hashedPassword = await bcrypt.hash(String(password), 10);
-
-  // Role and income are set by the server only; anything the client sends for them is ignored
-  var newUser = {
-    name: trimmedName,
-    email: normalizedEmail,
-    password: hashedPassword,
-    role: DEFAULT_ROLE,
-    income: DEFAULT_INCOME,
-    currency: DEFAULT_CURRENCY,
-    createdAt: new Date(),
-  };
-
-  var result = await db.collection("Users").insertOne(newUser);
-
-  var token = jwt.sign(
-    { id: result.insertedId, email: normalizedEmail, role: DEFAULT_ROLE },
-    process.env.JWT_SECRET,
-    { expiresIn: "1h" }
-  );
-
-  return res.json({
-    "message": "success",
-    "message": `Your role is ${DEFAULT_ROLE}`,
-    "token": token,
-    "data": {
-      "id": result.insertedId,
-      "name": trimmedName,
-      "email": normalizedEmail,
-      "role": DEFAULT_ROLE,
-      "income": DEFAULT_INCOME,
-      "currency": DEFAULT_CURRENCY,
-    },
-  });
 });
 
 // LOGIN
