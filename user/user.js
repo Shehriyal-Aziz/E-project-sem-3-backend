@@ -1,6 +1,8 @@
 const express = require("express");
 const router = express.Router();
 const bcrypt = require("bcrypt");
+const { ObjectId } = require("mongodb");
+const verifyToken = require("../middleware/auth");
 const jwt = require("jsonwebtoken");
 const { ConnectToDb } = require("../mongo");
 const crypto = require("crypto");
@@ -248,5 +250,290 @@ router.post("/contact-form", async (req, res) => {
   }
 });
 
+// GET ALL EXPOS
+router.get("/expos", async (req, res) => {
+  try {
+    const db = await ConnectToDb();
+
+    const expos = await db.collection("expos")
+      .find({ status: "Published" })
+      .toArray();
+
+    res.status(200).json({
+      msg: "success",
+      data: expos
+    });
+
+  } catch (err) {
+    console.error("Get Expos Error:", err);
+    res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
+
+
+// GET SINGLE EXPO
+router.get("/expos/:id", async (req, res) => {
+  try {
+    const { ObjectId } = require("mongodb");
+
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Invalid Expo ID"
+      });
+    }
+
+    const db = await ConnectToDb();
+
+    const expo = await db.collection("expos").findOne({
+      _id: new ObjectId(req.params.id),
+      status: "Published"
+    });
+
+    if (!expo) {
+      return res.status(404).json({
+        msg: "fail",
+        error: "Expo not found"
+      });
+    }
+
+    res.status(200).json({
+      msg: "success",
+      data: expo
+    });
+
+  } catch (err) {
+    console.error("Get Single Expo Error:", err);
+    res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
+
+// GET EXPO BOOTHS
+router.get("/expos/:id/booths", async (req, res) => {
+  try {
+    const expoId = req.params.id;
+
+    if (!ObjectId.isValid(expoId)) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Invalid Expo ID"
+      });
+    }
+
+    const db = await ConnectToDb();
+
+    const expo = await db.collection("expos").findOne({
+      _id: new ObjectId(expoId)
+    });
+
+    if (!expo) {
+      return res.status(404).json({
+        msg: "fail",
+        error: "Expo not found"
+      });
+    }
+
+    const booths = await db.collection("booths")
+      .find({ expoId: new ObjectId(expoId) })
+      .toArray();
+
+    return res.status(200).json({
+      msg: "success",
+      total: booths.length,
+      data: booths
+    });
+
+  } catch (err) {
+    console.error("Get Expo Booths Error:", err);
+    return res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
+
+
+// REGISTER FOR EXPO
+router.post("/register-expo", verifyToken, async (req, res) => {
+  try {
+    const { expoId } = req.body;
+
+    if (!expoId) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Expo ID is required"
+      });
+    }
+
+    if (!ObjectId.isValid(expoId)) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Invalid Expo ID"
+      });
+    }
+
+    const db = await ConnectToDb();
+
+    const user = await db.collection("user").findOne({
+      _id: new ObjectId(req.user.id)
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        msg: "fail",
+        error: "User not found"
+      });
+    }
+
+    const expo = await db.collection("expos").findOne({
+      _id: new ObjectId(expoId),
+      status: "Published"
+    });
+
+    if (!expo) {
+      return res.status(404).json({
+        msg: "fail",
+        error: "Expo not found or not available"
+      });
+    }
+
+    const existingRegistration = await db.collection("expoRegistrations").findOne({
+      userId: user._id,
+      expoId: expo._id
+    });
+
+    if (existingRegistration) {
+      return res.status(409).json({
+        msg: "fail",
+        error: "Already registered for this Expo"
+      });
+    }
+
+    const result = await db.collection("expoRegistrations").insertOne({
+      userId: user._id,
+      expoId: expo._id,
+      status: "Registered",
+      registeredAt: new Date()
+    });
+
+    return res.status(201).json({
+      msg: "success",
+      info: "Expo registration successful",
+      data: {
+        id: result.insertedId,
+        userId: user._id,
+        expoId: expo._id,
+        status: "Registered"
+      }
+    });
+
+  } catch (err) {
+    console.error("Register Expo Error:", err);
+    return res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
+
+
+// GET MY EXPO REGISTRATIONS
+router.get("/my-registrations", verifyToken, async (req, res) => {
+  try {
+    const db = await ConnectToDb();
+
+    const userId = new ObjectId(req.user.id);
+
+    const registrations = await db.collection("expoRegistrations")
+      .aggregate([
+        {
+          $match: { userId: userId }
+        },
+        {
+          $lookup: {
+            from: "expos",
+            localField: "expoId",
+            foreignField: "_id",
+            as: "expoDetails"
+          }
+        },
+        {
+          $unwind: {
+            path: "$expoDetails",
+            preserveNullAndEmptyArrays: false
+          }
+        }
+      ])
+      .toArray();
+
+    return res.status(200).json({
+      msg: "success",
+      total: registrations.length,
+      data: registrations
+    });
+
+  } catch (err) {
+    console.error("My Registrations Error:", err);
+    return res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
+
+
+// GET EXPO SCHEDULES
+router.get("/expos/:id/schedules", async (req, res) => {
+  try {
+    const expoId = req.params.id;
+
+    if (!ObjectId.isValid(expoId)) {
+      return res.status(400).json({
+        msg: "fail",
+        error: "Invalid Expo ID"
+      });
+    }
+
+    const db = await ConnectToDb();
+
+    const expo = await db.collection("expos").findOne({
+      _id: new ObjectId(expoId),
+      status: "Published"
+    });
+
+    if (!expo) {
+      return res.status(404).json({
+        msg: "fail",
+        error: "Expo not found or not available"
+      });
+    }
+
+    const schedules = await db.collection("schedules")
+      .find({
+        expoId: new ObjectId(expoId)
+      })
+      .sort({ date: 1 })
+      .toArray();
+
+    return res.status(200).json({
+      msg: "success",
+      total: schedules.length,
+      data: schedules
+    });
+
+  } catch (err) {
+    console.error("Get Expo Schedules Error:", err);
+    return res.status(500).json({
+      msg: "fail",
+      error: "Something went wrong"
+    });
+  }
+});
 
 module.exports = router;
