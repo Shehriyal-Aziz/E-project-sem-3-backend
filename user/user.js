@@ -84,18 +84,6 @@ router.post("/register", async (req, res) => {
 });
 
 // LOGIN
-var express = require("express");
-var bcrypt = require("bcryptjs");
-var jwt = require("jsonwebtoken");
-var { MongoClient } = require("mongodb");
-var router = express.Router();
-
-// ---------- Database connection ----------
-var mongoserver = new MongoClient(process.env.MONGO_URL);
-var db = mongoserver.db("Mernproject");
-
-var EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 // ---------- Login for all roles (attendee, exhibitor, admin) ----------
 router.post("/login", async (req, res) => {
 
