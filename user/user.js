@@ -536,4 +536,229 @@ router.get("/expos/:id/schedules", async (req, res) => {
   }
 });
 
+//  REGISTER FOR A SESSION
+router.post("/register-session", verifyToken, async (req, res) => {
+  try {
+    const sessionId = req.body.sessionId;
+
+    // Step 1: sessionId bheji hai ya nahi
+    if (!sessionId || !ObjectId.isValid(sessionId)) {
+      return res.status(400).json({ message: "Valid sessionId is required" });
+    }
+
+    const db = await ConnectToDb();
+    const userId = new ObjectId(req.user.id);
+
+    // Step 2: session database mein hai ya nahi
+    const session = await db
+      .collection("sessions")
+      .findOne({ _id: new ObjectId(sessionId) });
+
+    if (!session) {
+      return res.status(404).json({ message: "Session not found" });
+    }
+
+    // Step 3: user pehle se register to nahi
+    const alreadyRegistered = await db
+      .collection("session_registrations")
+      .findOne({ userId: userId, sessionId: new ObjectId(sessionId) });
+
+    if (alreadyRegistered) {
+      return res.status(400).json({ message: "Already registered for this session" });
+    }
+
+    // Step 4: seats bhar to nahi gayi
+    const totalRegistered = await db
+      .collection("session_registrations")
+      .countDocuments({ sessionId: new ObjectId(sessionId) });
+
+    if (totalRegistered >= session.capacity) {
+      return res.status(400).json({ message: "Session is full" });
+    }
+
+    // Step 5: registration save karo
+    await db.collection("session_registrations").insertOne({
+      userId: userId,
+      sessionId: new ObjectId(sessionId),
+      createdAt: new Date(),
+    });
+
+    return res.status(201).json({ message: "Registered for session successfully" });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// 8. BOOKMARK A SESSION
+router.post("/bookmarks", verifyToken, async (req, res) => {
+  try {
+    const sessionId = req.body.sessionId;
+
+    // Step 1: sessionId check
+    if (!sessionId || !ObjectId.isValid(sessionId)) {
+      return res.status(400).json({ message: "Valid sessionId is required" });
+    }
+
+    const db = await ConnectToDb();
+    const userId = new ObjectId(req.user.id);
+
+    // Step 2: session database mein hai ya nahi
+    const session = await db
+      .collection("sessions")
+      .findOne({ _id: new ObjectId(sessionId) });
+
+    if (!session) {
+      return res.status(404).json({ message: "Session not found" });
+    }
+
+    // Step 3: pehle se bookmark to nahi
+    const alreadyBookmarked = await db
+      .collection("bookmarks")
+      .findOne({ userId: userId, sessionId: new ObjectId(sessionId) });
+
+    if (alreadyBookmarked) {
+      return res.status(400).json({ message: "Session already bookmarked" });
+    }
+
+    // Step 4: bookmark save karo
+    await db.collection("bookmarks").insertOne({
+      userId: userId,
+      sessionId: new ObjectId(sessionId),
+      createdAt: new Date(),
+    });
+
+    return res.status(201).json({ message: "Session bookmarked successfully" });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// 9. VIEW BOOKMARKED SESSIONS
+router.get("/bookmarks", verifyToken, async (req, res) => {
+  try {
+    const db = await ConnectToDb();
+    const userId = new ObjectId(req.user.id);
+
+    // Step 1: is user ke saare bookmarks nikalo
+    const bookmarks = await db
+      .collection("bookmarks")
+      .find({ userId: userId })
+      .toArray();
+
+    // Step 2: har bookmark ki session details dhoondo
+    const sessions = [];
+    for (const bookmark of bookmarks) {
+      const session = await db
+        .collection("sessions")
+        .findOne({ _id: bookmark.sessionId });
+
+      if (session) {
+        sessions.push(session);
+      }
+    }
+
+    return res.status(200).json({ total: sessions.length, sessions: sessions });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// 10. REMOVE BOOKMARK
+router.delete("/bookmarks/:sessionId", verifyToken, async (req, res) => {
+  try {
+    const sessionId = req.params.sessionId;
+
+    // Step 1: id sahi hai ya nahi
+    if (!ObjectId.isValid(sessionId)) {
+      return res.status(400).json({ message: "Invalid sessionId" });
+    }
+
+    const db = await ConnectToDb();
+    const userId = new ObjectId(req.user.id);
+
+    // Step 2: bookmark delete karo
+    const result = await db
+      .collection("bookmarks")
+      .deleteOne({ userId: userId, sessionId: new ObjectId(sessionId) });
+
+    // Step 3: kuch delete hua ya nahi
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ message: "Bookmark not found" });
+    }
+
+    return res.status(200).json({ message: "Bookmark removed successfully" });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// 11. SEARCH / FILTER EXHIBITORS
+// Example: GET /user/exhibitors?search=tech&category=food
+router.get("/exhibitors", verifyToken, async (req, res) => {
+  try {
+    const search = req.query.search;
+    const category = req.query.category;
+
+    // Khali filter: kuch na bheja to saare exhibitors aayenge
+    const filter = {};
+
+    // Agar search bheja hai to companyName mein dhoondo
+    if (search) {
+      filter.companyName = { $regex: search, $options: "i" };
+    }
+
+    // Agar category bheji hai to sirf us category wale lao
+    if (category) {
+      filter.category = category;
+    }
+
+    const db = await ConnectToDb();
+
+    const exhibitors = await db
+      .collection("exhibitors")
+      .find(filter)
+      .toArray();
+
+    return res.status(200).json({
+      total: exhibitors.length,
+      exhibitors: exhibitors,
+    });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// 12. VIEW EXHIBITOR PROFILE
+router.get("/exhibitors/:id", verifyToken, async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    // Step 1: id sahi hai ya nahi
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid exhibitor id" });
+    }
+
+    const db = await ConnectToDb();
+
+    // Step 2: exhibitor dhoondo
+    const exhibitor = await db
+      .collection("exhibitors")
+      .findOne({ _id: new ObjectId(id) });
+
+    if (!exhibitor) {
+      return res.status(404).json({ message: "Exhibitor not found" });
+    }
+
+    return res.status(200).json({ exhibitor: exhibitor });
+  } catch (error) {
+    console.error(error);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
 module.exports = router;
