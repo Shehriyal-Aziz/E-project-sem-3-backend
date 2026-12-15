@@ -3,6 +3,7 @@ require("dotenv").config();
 const cors = require('cors');
 const UserRouter = require('./user/user');
 const { ConnectToDb } = require('./mongo');
+const ChatbotRouter = require('./router/chatbot');
 
 const server = express();
 server.use(cors());
@@ -10,6 +11,7 @@ server.use(express.json());
 
 // Routes
 server.use('/user', UserRouter);
+server.use('/chatbot' , ChatbotRouter)
 
 server.get("/", (req, res) => {
   res.json({ msg: "API is running successfully!" });
