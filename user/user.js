@@ -539,6 +539,9 @@ router.get("/expos/:id/schedules", async (req, res) => {
 //  REGISTER FOR A SESSION
 router.post("/register-session", verifyToken, async (req, res) => {
   try {
+    // MongoDB Atlas connection
+    const db = await ConnectToDb();
+
     const sessionId = req.body.sessionId;
 
     // Step 1: sessionId bheji hai ya nahi
@@ -546,7 +549,6 @@ router.post("/register-session", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Valid sessionId is required" });
     }
 
-    const db = await ConnectToDb();
     const userId = new ObjectId(req.user.id);
 
     // Step 2: session database mein hai ya nahi
@@ -561,7 +563,10 @@ router.post("/register-session", verifyToken, async (req, res) => {
     // Step 3: user pehle se register to nahi
     const alreadyRegistered = await db
       .collection("session_registrations")
-      .findOne({ userId: userId, sessionId: new ObjectId(sessionId) });
+      .findOne({
+        userId: userId,
+        sessionId: new ObjectId(sessionId)
+      });
 
     if (alreadyRegistered) {
       return res.status(400).json({ message: "Already registered for this session" });
@@ -583,13 +588,15 @@ router.post("/register-session", verifyToken, async (req, res) => {
       createdAt: new Date(),
     });
 
-    return res.status(201).json({ message: "Registered for session successfully" });
+    return res.status(201).json({
+      message: "Registered for session successfully"
+    });
+
   } catch (error) {
     console.error(error);
     return res.status(500).json({ message: "Server error" });
   }
 });
-
 // 8. BOOKMARK A SESSION
 router.post("/bookmarks", verifyToken, async (req, res) => {
   try {
