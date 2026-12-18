@@ -4,6 +4,8 @@ var jwt = require("jsonwebtoken");
 var bcrypt = require("bcryptjs");
 var multer = require("multer");
 var sendemail = require("../service/emailservice.js");
+var verifyToken = require("../middleware/auth");
+var { isExhibitor } = require("../middleware/auth");
 var fs = require("fs");
 var path = require("path");
 var { MongoClient, ObjectId } = require("mongodb");
@@ -1416,137 +1418,209 @@ router.post("/send-report/:exhibitionid", (req, res) => {
   }
 });
 
-//------------------------ SEND notification to admin ------------------------
-// -------------------------- Exhibitor notifies admin and emails all attendees --------------------------
-router.post("/send-notification", (req, res) => {
+
+
+// -------------------------- Exhibitor send messages to the admin --------------------------
+router.post("/send-message/:exhibitionid", verifyToken, isExhibitor, async (req, res) => {
   var body = req.body || {};
-  var token = String(body.token || "").trim();
-  var exhibitionId = String(body.exhibitionId || body.exhibitionid || "").trim();
-  var action = String(body.action || "").trim().toLowerCase();
-  var title = body.title;
-  var message = body.message;
+  var exhibitionId = req.params.exhibitionid;
+  var topic = String(body.topic || "exhibition").trim().toLowerCase();
+  var subject = String(body.subject || "").trim();
+  var text = String(body.message || "").trim();
+  var registrationId = String(body.registrationId || "").trim();
+  var error = "";
 
-  if (!token) {
-    res.json({ "message": "Please login first" });
-  } else if (!title || !message) {
-    res.json({ "message": "Enter title and message" });
-  } else if (!ObjectId.isValid(exhibitionId)) {
-    res.json({ "message": "Invalid exhibition id" });
-  } else if (action != "updated" && action != "cancelled") {
-    res.json({ "message": "Action must be updated or cancelled" });
+  if (!ObjectId.isValid(exhibitionId)) {
+    error = "Invalid exhibition id";
+  } else if (["exhibition", "registrations"].indexOf(topic) === -1) {
+    error = "Topic must be exhibition or registrations";
+  } else if (!text) {
+    error = "Enter the message";
+  } else if (text.length > 2000) {
+    error = "Message is too long. Maximum is 2000 characters";
+  } else if (subject.length > 120) {
+    error = "Subject is too long. Maximum is 120 characters";
+  } else if (registrationId && !ObjectId.isValid(registrationId)) {
+    error = "Invalid registration id";
+  }
+
+  if (error) {
+    res.json({ "message": error });
   } else {
-    jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
-      if (err) {
-        res.json({ "message": "Please login first", "reason": err.message });
-      } else {
-        var exhibitorId = new ObjectId(decoded.id);
+    var db = await ConnectToDb();
+    var exhibitorId = new ObjectId(req.user.id);
 
-        db.collection("users").findOne({ _id: exhibitorId }).then((user) => {
-          if (!user || user.role != "exhibitor") {
-            res.json({ "message": "Exhibitor was not found" });
-          } else {
-            db.collection("expos").findOne({
-              _id: new ObjectId(exhibitionId),
-              $or: [{ userid: exhibitorId }, { "createdBy.userid": exhibitorId }]
-            }).then((exhibition) => {
-              if (!exhibition) {
-                res.json({ "message": "Exhibition was not found in your exhibitions" });
-              } else {
-                // 1. notification for the admin
-                db.collection("Notifications").insertOne({
-                  "exhibitorid": user._id,
-                  "exhibitionid": exhibition._id,
-                  "sendTo": "admin",
-                  "action": action,
-                  "title": title,
-                  "message": message,
-                  "isRead": false,
-                  "createdAt": new Date()
-                }).then((result) => {
-                  // 2. all attendees of this expo (removed or cancelled ones are skipped)
-                  db.collection("Registrations").find({
-                    exhibitionid: exhibition._id,
-                    status: { $nin: ["removed", "cancelled"] }
-                  }).toArray().then((registrations) => {
-                    if (registrations.length === 0) {
-                      res.json({
-                        "message": "Notification sent to admin. No attendees to email",
-                        "notificationid": result.insertedId,
-                        "emailsSent": 0
-                      });
-                    } else {
-                      var userIds = registrations.map((r) => r.userid);
+    // makes text safe to place inside HTML
+    var escapeHtml = (value) => String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
 
-                      db.collection("users").find({ _id: { $in: userIds } }).toArray().then((attendees) => {
-                        var word = action === "cancelled" ? "CANCELLED" : "UPDATED";
-                        var color = action === "cancelled" ? "red" : "orange";
-                        var subject = "Exhibition " + action + ": " + exhibition.title;
-                        var attendeeText = "The exhibition " + exhibition.title + " has been " + action + ". " + message;
-
-                        // 3. notification for every attendee
-                        var notifications = registrations.map((reg) => {
-                          return {
-                            "sendTo": "attendee",
-                            "userid": reg.userid,
-                            "exhibitionid": exhibition._id,
-                            "registrationid": reg._id,
-                            "exhibitorid": user._id,
-                            "action": action,
-                            "title": "Exhibition " + action,
-                            "message": attendeeText,
-                            "isRead": false,
-                            "createdAt": new Date()
-                          };
-                        });
-
-                        db.collection("Notifications").insertMany(notifications).then(() => {
-                          // 4. email to every attendee
-                          var sendings = attendees.map((attendee) => {
-                            var html =
-                              "<p>Dear " + (attendee.name || attendee.email) + ",</p>" +
-                              "<p>The exhibition <b>" + exhibition.title + "</b> has been " +
-                              "<b style='color:" + color + ";'>" + word + "</b> by the exhibitor.</p>" +
-                              "<p><b>" + title + "</b><br>" + message + "</p>" +
-                              "<table cellpadding='6' style='border-collapse:collapse;'>" +
-                                "<tr><td><b>Exhibition</b></td><td>" + exhibition.title + "</td></tr>" +
-                                "<tr><td><b>Venue</b></td><td>" + (exhibition.venue || "-") + "</td></tr>" +
-                                "<tr><td><b>Start date</b></td><td>" + new Date(exhibition.startDate).toDateString() + "</td></tr>" +
-                                "<tr><td><b>End date</b></td><td>" + new Date(exhibition.endDate).toDateString() + "</td></tr>" +
-                              "</table>" +
-                              (action === "cancelled"
-                                ? "<p>Your ticket for this exhibition is no longer valid. We apologize for the inconvenience.</p>"
-                                : "<p>Please check the updated details above before you attend.</p>");
-
-                            // true when sent, false when failed, so one bad address does not stop the others
-                            return new Promise((resolve) => {
-                              sendemail(attendee.email, subject, html, (mailError) => {
-                                resolve(!mailError);
-                              });
-                            });
-                          });
-
-                          Promise.all(sendings).then((sent) => {
-                            var okCount = sent.filter((ok) => ok).length;
-
-                            res.json({
-                              "message": "Notification sent to admin and attendees were notified",
-                              "notificationid": result.insertedId,
-                              "attendeeNotifications": notifications.length,
-                              "emailsSent": okCount,
-                              "emailsFailed": sent.length - okCount
-                            });
-                          });
-                        });
-                      });
-                    }
-                  });
-                });
-              }
-            });
-          }
-        });
-      }
+    // the exhibition must belong to this exhibitor
+    var exhibition = await db.collection("expos").findOne({
+      "_id": new ObjectId(exhibitionId),
+      "$or": [{ "userid": exhibitorId }, { "createdBy.userid": exhibitorId }]
     });
+
+    if (!exhibition) {
+      res.json({ "message": "Exhibition was not found in your exhibitions" });
+    } else {
+      // optional: the message is about one registration of this exhibition
+      var registration = null;
+      var registeredUser = null;
+
+      if (registrationId) {
+        registration = await db.collection("Registrations").findOne({
+          "_id": new ObjectId(registrationId),
+          "exhibitionid": exhibition._id
+        });
+        if (registration) {
+          registeredUser = await db.collection("users").findOne({ "_id": registration.userid });
+        }
+      }
+
+      if (registrationId && !registration) {
+        res.json({ "message": "Registration was not found in this exhibition" });
+      } else {
+        var admins = await db.collection("users").find({ "role": "admin" }).toArray();
+
+        if (admins.length === 0) {
+          res.json({ "message": "No admin was found to receive the message" });
+        } else {
+          var exhibitor = await db.collection("users").findOne({ "_id": exhibitorId });
+          var exhibitorName = (exhibitor && (exhibitor.name || exhibitor.email)) || "Exhibitor";
+          var expoName = exhibition.title || exhibition.name;
+          var topicLabel = topic === "registrations" ? "Registrations" : "Exhibition";
+          var finalSubject = subject || (topicLabel + ": " + expoName);
+
+          // registration numbers are added only when the message is about registrations
+          var stats = null;
+
+          if (topic === "registrations") {
+            var list = db.collection("Registrations");
+            var counts = await Promise.all([
+              list.countDocuments({ "exhibitionid": exhibition._id }),
+              list.countDocuments({ "exhibitionid": exhibition._id, "status": { "$in": ["approved", "confirmed"] } }),
+              list.countDocuments({ "exhibitionid": exhibition._id, "status": { "$in": ["cancelled", "rejected", "removed"] } })
+            ]);
+
+            stats = {
+              "total": counts[0],
+              "approved": counts[1],
+              "cancelled": counts[2],
+              "pending": counts[0] - counts[1] - counts[2],
+              "expectedAmount": counts[1] * (Number(exhibition.amount) || 0)
+            };
+          }
+
+          var now = new Date();
+
+          // 1. save the message
+          var saved = await db.collection("Messages").insertOne({
+            "from": "exhibitor",
+            "to": "admin",
+            "exhibitorid": exhibitorId,
+            "exhibitorName": exhibitorName,
+            "exhibitionid": exhibition._id,
+            "exhibitionName": expoName,
+            "topic": topic,
+            "registrationid": registration ? registration._id : null,
+            "subject": finalSubject,
+            "message": text,
+            "stats": stats,
+            "isRead": false,
+            "createdAt": now
+          });
+
+          // 2. one notification for each admin
+          var notificationText = exhibitorName + " sent a message about " +
+            (topic === "registrations" ? "the registrations of " : "the exhibition ") + expoName + ": " + text;
+
+          var notifications = admins.map((admin) => {
+            return {
+              "sendTo": "admin",
+              "userid": admin._id,
+              "exhibitorid": exhibitorId,
+              "exhibitionid": exhibition._id,
+              "registrationid": registration ? registration._id : null,
+              "messageid": saved.insertedId,
+              "type": "exhibitor_message",
+              "title": "New message: " + finalSubject,
+              "message": notificationText,
+              "isRead": false,
+              "createdAt": now
+            };
+          });
+
+          await db.collection("Notifications").insertMany(notifications);
+
+          // 3. email to each admin
+          var statsHtml = stats
+            ? "<h3>Registrations</h3>" +
+              "<table cellpadding='6' style='border-collapse:collapse;'>" +
+                "<tr><td><b>Total registered</b></td><td>" + stats.total + "</td></tr>" +
+                "<tr><td><b>Approved</b></td><td>" + stats.approved + "</td></tr>" +
+                "<tr><td><b>Pending</b></td><td>" + stats.pending + "</td></tr>" +
+                "<tr><td><b>Cancelled / removed</b></td><td>" + stats.cancelled + "</td></tr>" +
+                "<tr><td><b>Expected amount</b></td><td>" + stats.expectedAmount + "</td></tr>" +
+              "</table>"
+            : "";
+
+          var registrationHtml = registration
+            ? "<p><b>About the registration of:</b> " +
+              escapeHtml((registeredUser && (registeredUser.name || registeredUser.email)) || registration.userName || "-") +
+              " (status: " + escapeHtml(registration.status || "registered") + ")</p>"
+            : "";
+
+          var html =
+            "<p>Dear Admin,</p>" +
+            "<p>Exhibitor <b>" + escapeHtml(exhibitorName) + "</b> sent you a message about " +
+            (topic === "registrations" ? "the registrations of" : "the exhibition") +
+            " <b>" + escapeHtml(expoName) + "</b>.</p>" +
+            "<h3>" + escapeHtml(finalSubject) + "</h3>" +
+            "<p>" + escapeHtml(text) + "</p>" +
+            registrationHtml +
+            "<table cellpadding='6' style='border-collapse:collapse;'>" +
+              "<tr><td><b>Exhibition</b></td><td>" + escapeHtml(expoName) + "</td></tr>" +
+              "<tr><td><b>Venue</b></td><td>" + escapeHtml(exhibition.venue || "-") + "</td></tr>" +
+            "</table>" +
+            statsHtml;
+
+          // each promise gives true when the email was sent, false when it failed
+          var sendings = admins.map((admin) => {
+            return new Promise((resolve) => {
+              sendemail(admin.email, "Message from exhibitor: " + finalSubject, html, (mailError) => {
+                if (mailError) {
+                  console.log("Email to admin failed:", mailError.message);
+                }
+                resolve(!mailError);
+              });
+            });
+          });
+
+          var results = await Promise.all(sendings);
+          var emailsSent = results.filter((ok) => ok).length;
+
+          res.json({
+            "message": "Message sent to admin",
+            "messageid": saved.insertedId,
+            "notification": notificationText,
+            "adminsNotified": admins.length,
+            "emailsSent": emailsSent,
+            "emailsFailed": results.length - emailsSent,
+            "data": {
+              "exhibition": expoName,
+              "topic": topic,
+              "subject": finalSubject,
+              "registrationid": registration ? registration._id : null,
+              "stats": stats
+            }
+          });
+        }
+      }
+    }
   }
 });
 
