@@ -2292,4 +2292,248 @@ router.delete("/notifications", verifyToken, isAdmin, async (req, res) => {
 });
 
 
+// ------------------------------------------------------------- Admin view messages -------------------------------------------------------------
+var escapeRegex = function (value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+};
+
+// every message the admin can see: sent to "admin" (exhibitor messages) or sent to this admin's id
+var adminMessageFilter = function (adminId) {
+  return { "$or": [{ "to": "admin" }, { "receiver": new ObjectId(adminId) }] };
+};
+
+// adds "status" (read / unread) and "text" so the page does not need to know the old and new field names
+var shapeMessage = function (m) {
+  m["status"] = m.isRead === true ? "read" : "unread";
+  m["text"] = m.message || m.content || "";
+  return m;
+};
+
+// ------------------------------------------------------------- Admin views all messages -------------------------------------------------------------
+// GET /admin/messages
+// optional: ?status=read|unread  ?search=text  ?page=1  ?limit=20
+router.get("/messages", verifyToken, isAdmin, async (req, res) => {
+  var status = String(req.query.status || "").trim().toLowerCase();
+  var search = String(req.query.search || "").trim();
+  var page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  var limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+
+  if (status && status !== "read" && status !== "unread") {
+    res.json({ "message": "Status must be read or unread" });
+  } else {
+    var db = await ConnectToDb();
+    var list = db.collection("Messages");
+    var mine = adminMessageFilter(req.user.id);
+    var conditions = [mine];
+
+    if (status === "read") {
+      conditions.push({ "isRead": true });
+    } else if (status === "unread") {
+      conditions.push({ "isRead": { "$ne": true } });
+    }
+    if (search) {
+      var pattern = new RegExp(escapeRegex(search), "i");
+      conditions.push({
+        "$or": [
+          { "subject": pattern },
+          { "message": pattern },
+          { "content": pattern },
+          { "exhibitorName": pattern },
+          { "exhibitionName": pattern }
+        ]
+      });
+    }
+
+    var filter = { "$and": conditions };
+
+    var results = await Promise.all([
+      list.countDocuments(filter),
+      list.find(filter).sort({ "createdAt": -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      list.countDocuments(mine),
+      list.countDocuments({ "$and": [mine, { "isRead": true }] })
+    ]);
+
+    var total = results[0];
+
+    res.json({
+      "message": "success",
+      "total": total,
+      "page": page,
+      "limit": limit,
+      "pages": Math.ceil(total / limit),
+      "counts": {
+        "all": results[2],
+        "read": results[3],
+        "unread": results[2] - results[3]
+      },
+      "data": results[1].map(shapeMessage)
+    });
+  }
+});
+
+// ------------------------------------------------------------- Admin opens one message (it becomes read) -------------------------------------------------------------
+// GET /admin/messages/:id
+router.get("/messages/:id", verifyToken, isAdmin, async (req, res) => {
+  var id = req.params.id;
+
+  if (!ObjectId.isValid(id)) {
+    res.json({ "message": "Invalid message id" });
+  } else {
+    var db = await ConnectToDb();
+    var message = await db.collection("Messages").findOne({
+      "$and": [{ "_id": new ObjectId(id) }, adminMessageFilter(req.user.id)]
+    });
+
+    if (!message) {
+      res.json({ "message": "Message not found" });
+    } else {
+      // opening a message marks it as read
+      if (message.isRead !== true) {
+        var changes = { "isRead": true, "readAt": new Date(), "readBy": new ObjectId(req.user.id) };
+        await db.collection("Messages").updateOne({ "_id": message._id }, { "$set": changes });
+        message = Object.assign({}, message, changes);
+      }
+
+      res.json({ "message": "success", "data": shapeMessage(message) });
+    }
+  }
+});
+
+// ------------------------------------------------------------- Admin changes the status of one message -------------------------------------------------------------
+// PUT /admin/messages/:id/status   body: { "status": "read" }  or  { "status": "unread" }
+router.put("/messages/:id/status", verifyToken, isAdmin, async (req, res) => {
+  var id = req.params.id;
+  var status = String((req.body && req.body.status) || "").trim().toLowerCase();
+
+  if (!ObjectId.isValid(id)) {
+    res.json({ "message": "Invalid message id" });
+  } else if (status !== "read" && status !== "unread") {
+    res.json({ "message": "Status must be read or unread" });
+  } else {
+    var db = await ConnectToDb();
+    var message = await db.collection("Messages").findOne({
+      "$and": [{ "_id": new ObjectId(id) }, adminMessageFilter(req.user.id)]
+    });
+
+    if (!message) {
+      res.json({ "message": "Message not found" });
+    } else if (shapeMessage(Object.assign({}, message)).status === status) {
+      res.json({ "message": "Message is already " + status });
+    } else {
+      var changes = status === "read"
+        ? { "isRead": true, "readAt": new Date(), "readBy": new ObjectId(req.user.id) }
+        : { "isRead": false, "readAt": null, "readBy": null };
+
+      await db.collection("Messages").updateOne({ "_id": message._id }, { "$set": changes });
+
+      res.json({
+        "message": "Message marked as " + status,
+        "data": shapeMessage(Object.assign({}, message, changes))
+      });
+    }
+  }
+});
+
+// ------------------------------------------------------------- Admin changes the status of many messages -------------------------------------------------------------
+// PUT /admin/messages/status   body: { "ids": ["...", "..."], "status": "read" }
+//                              or { "all": true, "status": "read" } to change every message
+router.put("/messages/status", verifyToken, isAdmin, async (req, res) => {
+  var body = req.body || {};
+  var ids = Array.isArray(body.ids) ? body.ids.map(function (i) { return String(i).trim(); }) : [];
+  var all = body.all === true;
+  var status = String(body.status || "").trim().toLowerCase();
+
+  if (status !== "read" && status !== "unread") {
+    res.json({ "message": "Status must be read or unread" });
+  } else if (ids.length === 0 && !all) {
+    res.json({ "message": "Send the ids of the messages, or all: true" });
+  } else if (ids.length > 200) {
+    res.json({ "message": "You can change at most 200 messages at once" });
+  } else if (ids.some(function (i) { return !ObjectId.isValid(i); })) {
+    res.json({ "message": "One of the ids is invalid" });
+  } else {
+    var db = await ConnectToDb();
+    var conditions = [adminMessageFilter(req.user.id)];
+
+    if (!all) {
+      conditions.push({ "_id": { "$in": ids.map(function (i) { return new ObjectId(i); }) } });
+    }
+
+    var changes = status === "read"
+      ? { "isRead": true, "readAt": new Date(), "readBy": new ObjectId(req.user.id) }
+      : { "isRead": false, "readAt": null, "readBy": null };
+
+    var result = await db.collection("Messages").updateMany({ "$and": conditions }, { "$set": changes });
+
+    res.json({
+      "message": result.matchedCount + " message(s) marked as " + status,
+      "matched": result.matchedCount,
+      "status": status
+    });
+  }
+});
+
+// ------------------------------------------------------------- Admin deletes one message -------------------------------------------------------------
+// DELETE /admin/messages/:id
+router.delete("/messages/:id", verifyToken, isAdmin, async (req, res) => {
+  var id = req.params.id;
+
+  if (!ObjectId.isValid(id)) {
+    res.json({ "message": "Invalid message id" });
+  } else {
+    var db = await ConnectToDb();
+    var message = await db.collection("Messages").findOne({
+      "$and": [{ "_id": new ObjectId(id) }, adminMessageFilter(req.user.id)]
+    });
+
+    if (!message) {
+      res.json({ "message": "Message not found" });
+    } else {
+      await db.collection("Messages").deleteOne({ "_id": message._id });
+
+      res.json({
+        "message": "Message deleted successfully",
+        "data": { "_id": message._id, "subject": message.subject || null }
+      });
+    }
+  }
+});
+
+// ------------------------------------------------------------- Admin deletes many messages -------------------------------------------------------------
+// DELETE /admin/messages   body: { "ids": ["...", "..."] }
+//                          or { "status": "read" } to delete every message that is already read
+router.delete("/messages", verifyToken, isAdmin, async (req, res) => {
+  var body = req.body || {};
+  var ids = Array.isArray(body.ids) ? body.ids.map(function (i) { return String(i).trim(); }) : [];
+  var status = String(body.status || "").trim().toLowerCase();
+
+  if (ids.length === 0 && !status) {
+    res.json({ "message": "Send the ids of the messages, or status read to delete" });
+  } else if (ids.length > 200) {
+    res.json({ "message": "You can delete at most 200 messages at once" });
+  } else if (ids.some(function (i) { return !ObjectId.isValid(i); })) {
+    res.json({ "message": "One of the ids is invalid" });
+  } else if (ids.length === 0 && status !== "read") {
+    // unread messages are never deleted in bulk, so nothing unseen is lost
+    res.json({ "message": "Bulk delete by status works only for read messages" });
+  } else {
+    var db = await ConnectToDb();
+    var conditions = [adminMessageFilter(req.user.id)];
+
+    if (ids.length > 0) {
+      conditions.push({ "_id": { "$in": ids.map(function (i) { return new ObjectId(i); }) } });
+    } else {
+      conditions.push({ "isRead": true });
+    }
+
+    var result = await db.collection("Messages").deleteMany({ "$and": conditions });
+
+    res.json({
+      "message": result.deletedCount + " message(s) deleted",
+      "deleted": result.deletedCount
+    });
+  }
+});
+
+
 module.exports = router;
