@@ -21,6 +21,7 @@
     "jsonwebtoken": "^9.0.3",
     "mongodb": "^7.10.0",
     "multer": "^2.5.0",
+    "node": "^26.14.0",
     "nodemailer": "^10.6.3"
   },
   "devDependencies": {
