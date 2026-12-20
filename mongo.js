@@ -11,7 +11,7 @@ async function ConnectToDb() {
     const mongoserver = new MongoClient(URL);
     await mongoserver.connect();
     console.log("Connected to MongoDB");
-    cachedDb = mongoserver.db("e-project");
+  cachedDb = mongoserver.db("EVENTSPHERE_RAG");
     return cachedDb;
   } catch (error) {
     console.error("Failed to connect to MongoDB:", error);
